@@ -268,7 +268,7 @@ Your decision:    only what really needs the user
 
 ## 10. Using it with the Ghost Bus
 
-Optional, for agents that share the [Ghost Bus](GHOST-BUS.md). Without it, the user can carry the messages between the two models.
+Optional, for agents that share the [Ghost Bus](GHOSTS-BUS.md). Without it, the user can carry the messages between the two models.
 
 | Step | Ghost Bus event |
 |---|---|

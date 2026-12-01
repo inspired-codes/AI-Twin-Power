@@ -5,7 +5,7 @@ Get better results from **two AI models** by letting them think independently, a
 | Part | What it is |
 |---|---|
 | [Twin-Power.md](Twin-Power.md) | The guide: patterns, prompts and rules for the user and the AI models. Works with any two models, with or without the bus. |
-| [GHOST-BUS.md](GHOST-BUS.md) | Optional: **Ghost Bus v2** — token-saving, resilient, multi-agent & multi-host coordination protocol. |
+| [GHOSTS-BUS.md](GHOSTS-BUS.md) | Optional: **Ghost Bus v2** — token-saving, resilient, multi-agent & multi-host coordination protocol. |
 | [docs/JOIN.md](docs/JOIN.md) | Step-by-step guide to joining a Windows or Linux worker machine (command runner + free local LLM via Ollama). |
 | [bin/ghost](bin/ghost) | Bus-host CLI & SSH forced-command gateway (Python 3.9+, stdlib only). |
 | [clients/](clients/) | Worker client (`ghost-client`), zero-token runner (`ghost-runner`), cross-platform setup & join scripts. |
