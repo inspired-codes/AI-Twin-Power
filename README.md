@@ -1,12 +1,13 @@
 # AI Twin Power
 
-Get better results from **two AI models** by letting them think independently, argue with evidence and align on one recommendation — optionally connected over **Ghost Bus v2** across one or more machines.
+Make AI-supported engineering **efficient, automated, and frictionless across machines**: let two AI models think independently, argue with evidence and align — backed by **Ghost Bus v2** for token-saving local and remote execution across Windows, Linux, and macOS.
 
 | Part | What it is |
 |---|---|
 | [Twin-Power.md](Twin-Power.md) | The guide: patterns, prompts and rules for the user and the AI models. Works with any two models, with or without the bus. |
-| [GHOSTS-BUS.md](GHOSTS-BUS.md) | Optional: **Ghost Bus v2** — token-saving, resilient, multi-agent & multi-host coordination protocol. |
+| [GHOSTS-BUS.md](GHOSTS-BUS.md) | **Ghost Bus v2** — token-saving, resilient, multi-agent & multi-host coordination protocol. |
 | [docs/JOIN.md](docs/JOIN.md) | Step-by-step guide to joining a Windows or Linux worker machine (command runner + free local LLM via Ollama). |
+| [docs/ARCHITECTURE-PROPOSAL-agy.md](docs/ARCHITECTURE-PROPOSAL-agy.md) · [docs/ARCHITECTURE-PROPOSAL-claude.md](docs/ARCHITECTURE-PROPOSAL-claude.md) | Blind dual-design proposals for the next-stage multi-OS (Windows, Linux, macOS) work-sharing architecture. |
 | [bin/ghost](bin/ghost) | Bus-host CLI & SSH forced-command gateway (Python 3.9+, stdlib only). |
 | [clients/](clients/) | Worker client (`ghost-client`), zero-token runner (`ghost-runner`), cross-platform setup & join scripts. |
 | [tests/test_ghost.py](tests/test_ghost.py) | Full unit & integration test suite (including fake SSH running the real gateway). |
