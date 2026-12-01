@@ -1,2 +1,5 @@
-# Runtime state of a local Ghost Bus
 .ghosts/
+.ghosts-test/
+__pycache__/
+*.pyc
+dist/

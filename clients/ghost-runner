@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""Ghost Bus runner: a zero-AI-token worker for one host.
+
+Roles (from the instance name):
+  <host>-run   executes allowlisted command profiles (tests, builds, smoke checks)
+  <host>-llm   runs simple text jobs on the host's free local LLM (Ollama API)
+
+Loop: ghost wait --json → claim supported tasks (first wins) → execute → upload artifacts → result.
+Only profiles defined in the local runner config are ever executed; task fields are data:
+task args reach command profiles only as GHOST_ARG_<NAME> environment variables, never as command text.
+
+Usage: ghost-runner --me winbox-run [--config ~/.ghost/runner.json] [--once]
+Stdlib only, Python >= 3.8, Windows/Linux/macOS.
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+VERSION = "2.0.0-dev"
+HERE = Path(__file__).resolve().parent
+IS_WIN = os.name == "nt"
+MAX_UPLOAD = 50 * 1024 * 1024
+NO_WINDOW = 0x08000000 if IS_WIN else 0          # CREATE_NO_WINDOW: no console flashes under pythonw
+DEFAULT_PARAM_RE = r"^[A-Za-z0-9_.][A-Za-z0-9._:/=,+*@~ -]{0,199}$"   # no shell/cmd.exe metacharacters, no leading '-'
+LOCK_LEASE_MIN = 15
+
+
+def log(msg):
+    print(f"{dt.datetime.now():%H:%M:%S} ghost-runner: {msg}", file=sys.stderr, flush=True)
+
+
+def expand(p):
+    return str(Path(os.path.expandvars(str(p))).expanduser())
+
+
+class Runner:
+    def __init__(self, me, cfg, once=False):
+        if not re.match(r"^[a-z0-9]+-(run|llm)$", me):
+            raise SystemExit("ghost-runner: --me must be <host>-run or <host>-llm")
+        self.me, self.cfg, self.once = me, cfg, once
+        self.host, self.role = me.rsplit("-", 1)
+        self.work = Path(expand(cfg.get("work_dir", "~/.ghost/work")))
+        self.work.mkdir(parents=True, exist_ok=True)
+        default_ghost = [sys.executable, str(HERE / "ghost-client")]
+        self.ghost_cmd = [expand(x) for x in cfg.get("ghost", default_ghost)]
+        self.git_cmd = [expand(x) for x in cfg.get("git", self.ghost_cmd + ["git"])]
+        self.profiles = {k: v for k, v in (cfg.get("profiles") or {}).items()
+                         if v.get("kind") == ("llm" if self.role == "llm" else "cmd")}
+        self.llm = cfg.get("llm") or {}
+        self.last_register = 0.0
+
+    # ── bus helpers ──
+    def ghost(self, *args, stdin=None, capture=True, timeout=None):
+        try:
+            p = subprocess.run(self.ghost_cmd + [str(a) for a in args], input=stdin, capture_output=capture,
+                               timeout=timeout, creationflags=NO_WINDOW)
+        except subprocess.TimeoutExpired:
+            return 3, b"", b""
+        return p.returncode, (p.stdout or b""), (p.stderr or b"")
+
+    def send_result(self, seq, kind, text, body=""):
+        args = ["result", seq, self.me, kind, text[:150]]
+        if body:
+            args += ["--body", body[:4000]]
+        rc, out, err = self.ghost(*args)
+        if rc:
+            log(f"result for #{seq} failed: {err.decode(errors='replace').strip()}")
+
+    # ── capabilities ──
+    def capabilities(self):
+        caps = {"os": f"{platform.system()} {platform.release()}", "cpus": os.cpu_count(), "ram_gb": ram_gb(),
+                "role": self.role, "profiles": sorted(self.profiles), "runner": VERSION}
+        if self.cfg.get("gpu"):
+            caps["gpu"] = str(self.cfg["gpu"])[:60]
+        if self.role == "llm":
+            caps["llm"] = {"models": self.llm_models()[:8], "endpoint_ok": bool(self.llm_models())}
+        return caps
+
+    def register(self):
+        rc, _, err = self.ghost("node", "register", self.host, stdin=json.dumps(self.capabilities()).encode())
+        if rc:
+            log(f"node register failed: {err.decode(errors='replace').strip()}")
+        self.last_register = time.time()
+
+    def llm_models(self):
+        try:
+            with urllib.request.urlopen(self.llm.get("endpoint", "http://127.0.0.1:11434") + "/api/tags", timeout=5) as r:
+                return [m.get("name") for m in json.load(r).get("models", []) if m.get("name")]
+        except (OSError, ValueError, urllib.error.URLError):
+            return []
+
+    # ── main loop ──
+    def ack_path(self):
+        return self.work / "_state" / f"{self.me}.ack"
+
+    def loop(self):
+        log(f"{self.me} up · role {self.role} · profiles {', '.join(sorted(self.profiles)) or '-'}")
+        self.register()
+        if self.role == "run":       # a crashed predecessor may still hold the host lock
+            self.ghost("lock", "release", f"host:{self.host}", self.me)
+        backoff = 1
+        while True:
+            if time.time() - self.last_register > 600:
+                self.register()
+            # always explicit: a batch counts as handled only once this runner says so
+            ack = self.ack_path().read_text().strip() if self.ack_path().exists() else ""
+            args = ["wait", self.me, "--json", "--timeout", self.cfg.get("wait_timeout", 600),
+                    "--ack", ack if ack.isdigit() else "0"]
+            rc, out, err = self.ghost(*args)
+            if rc == 3:
+                if self.once:
+                    return
+                continue
+            if rc == 4:
+                log("superseded by another waiter for this instance; exiting")
+                return
+            if rc != 0:
+                log(f"wait failed (rc {rc}): {err.decode(errors='replace').strip()[:200]}; retry in {backoff}s")
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 60)
+                continue
+            backoff = 1
+            upto = None
+            for line in out.decode("utf-8", "replace").splitlines():
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if ev.get("ghost") == "batch":
+                    upto = ev.get("upto")
+                    continue
+                try:
+                    self.handle(ev)
+                except Exception as e:       # never let one poison event block the queue forever
+                    log(f"event #{ev.get('seq')} skipped: {e!r}")
+            if isinstance(upto, int):        # whole batch handled → ack it with the next wait
+                self.ack_path().parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.ack_path().with_suffix(".tmp")
+                tmp.write_text(str(upto))
+                os.replace(tmp, self.ack_path())
+            if self.once:
+                return
+
+    def handle(self, ev):
+        typ = ev.get("type")
+        if typ == "ping":
+            self.ghost("send", self.me, ev.get("from"), "pong", f"{self.me} alive ({self.role})", "--re", ev["seq"])
+            return
+        if typ != "task" or not isinstance(ev.get("task"), dict):
+            return
+        spec, seq = ev["task"], ev["seq"]
+        prof = self.profiles.get(spec.get("profile"))
+        why = None
+        origin = ev.get("host") or "local"
+        if not isinstance(seq, int) or not all(isinstance(spec.get(k, ""), str) for k in ("profile", "repo", "sha")):
+            return
+        if spec.get("sha") and not re.match(r"^[0-9a-f]{4,40}$", spec["sha"]):
+            why = "invalid sha"
+        elif spec.get("repo") and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", spec["repo"]):
+            why = "invalid repo name"
+        elif not prof:
+            why = f"profile '{spec.get('profile')}' not offered by {self.me}"
+        elif origin not in prof.get("allow_hosts", ["local", self.host]) and "*" not in prof.get("allow_hosts", []):
+            why = f"profile '{spec.get('profile')}' does not accept tasks from host '{origin}'"
+        elif self.role == "run" and spec.get("repo") and spec["repo"] not in prof.get("repos", []):
+            why = f"repo '{spec.get('repo')}' not allowed for profile '{spec.get('profile')}' on {self.host}"
+        else:
+            args = spec.get("args") or {}
+            bad = [k for k in args if k not in prof.get("params", [])]
+            pats = prof.get("param_patterns") or {}
+            badv = [k for k, v in args.items() if k not in bad and not re.fullmatch(pats.get(k, DEFAULT_PARAM_RE), str(v))]
+            if bad:
+                why = f"params not allowed: {', '.join(bad)}"
+            elif badv:
+                why = f"param value rejected: {', '.join(badv)}"
+        if why:
+            if ev.get("to") == self.me:                 # addressed to me personally → say no
+                self.send_result(seq, "fail", why)
+            else:
+                log(f"skip #{seq}: {why}")
+            return
+        rc, out, _ = self.ghost("claim", seq, self.me)
+        if rc != 0:
+            log(f"#{seq}: {out.decode(errors='replace').strip()}")
+            return
+        log(f"#{seq} claimed [{spec.get('profile')}] {ev.get('text')}")
+        tdir = self.work / "_tasks" / str(seq)
+        outdir = tdir / "out"
+        outdir.mkdir(parents=True, exist_ok=True)
+        stop = threading.Event()
+        started = time.time()
+
+        def beat():
+            while not stop.wait(60):
+                self.ghost("progress", seq, self.me, f"running {int((time.time() - started) / 60)}m")
+                if self.role == "run":
+                    self.ghost("lock", "renew", f"host:{self.host}", self.me, "--lease", LOCK_LEASE_MIN)
+
+        threading.Thread(target=beat, daemon=True).start()
+        locked = False
+        try:
+            if self.role == "run":
+                locked = self.acquire_host_lock(seq, stop)
+                kind, text, body = self.run_cmd(ev, prof, tdir, outdir)
+            else:
+                kind, text, body = self.run_llm(ev, prof, tdir, outdir)
+            self.upload(seq, outdir)
+            self.send_result(seq, kind, text, body)
+            if kind == "fail" and spec.get("escalate") in ("claude", "agy"):
+                self.ghost("send", self.me, f"{self.host}-{spec['escalate']}", "request",
+                           f"Diagnose failed #{seq}: {ev.get('text', '')}"[:150], "--re", seq, "--ref", f"artifact:{seq}")
+        except Exception as e:                           # never leave a claimed task hanging
+            log(f"#{seq} runner error: {e!r}")
+            self.send_result(seq, "fail", f"runner error: {e}"[:150])
+        finally:
+            stop.set()
+            if locked:
+                self.ghost("lock", "release", f"host:{self.host}", self.me)
+
+    def acquire_host_lock(self, seq, stop):
+        deadline = time.time() + 1800
+        while True:
+            rc, out, _ = self.ghost("lock", "acquire", f"host:{self.host}", self.me, f"task #{seq}", "--lease", LOCK_LEASE_MIN)
+            if rc == 0:
+                return True
+            if time.time() > deadline:
+                raise RuntimeError("host lock not available within 30 min")
+            self.ghost("progress", seq, self.me, "waiting for host lock")
+            if stop.wait(15):
+                return False
+
+    def upload(self, seq, outdir):
+        files = [p for p in sorted(outdir.iterdir()) if p.is_file() and p.stat().st_size <= MAX_UPLOAD
+                 and re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", p.name)]
+        if files:
+            rc, _, err = self.ghost("artifact", "put", seq, self.me, *files)
+            if rc:
+                log(f"artifact upload for #{seq} failed: {err.decode(errors='replace').strip()}")
+
+    def fetch_inputs(self, ev, tdir):
+        names = (ev["task"].get("inputs") or [])
+        d = tdir / "inputs"
+        d.mkdir(parents=True, exist_ok=True)
+        for n in names:
+            if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", n):
+                raise RuntimeError(f"bad input name {n!r}")
+            rc, _, err = self.ghost("artifact", "get", ev["seq"], n, "--out", d / n)
+            if rc:
+                raise RuntimeError(f"input {n} download failed: {err.decode(errors='replace').strip()[:100]}")
+        return d
+
+    # ── command profiles ──
+    def prepare_repo(self, spec, prof):
+        repo, sha = spec.get("repo"), spec.get("sha")
+        url = (self.cfg.get("repo_urls") or {}).get(repo) or self.cfg.get("repo_url", "").replace("{repo}", repo)
+        if not url:
+            raise RuntimeError(f"no clone URL for {repo} in runner config")
+        rdir = self.work / repo
+        if not (rdir / ".git").exists():
+            self.git("clone", "--quiet", url, str(rdir))
+        self.git("-C", str(rdir), "fetch", "--quiet", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*")
+        if self.git("-C", str(rdir), "checkout", "--quiet", "--force", "--detach", sha, check=False):
+            self.git("-C", str(rdir), "fetch", "--quiet", "origin", sha)
+            self.git("-C", str(rdir), "checkout", "--quiet", "--force", "--detach", sha)
+        if prof.get("clean", True):
+            self.git("-C", str(rdir), "clean", "-ffdq")
+        return rdir
+
+    def git(self, *args, check=True):
+        p = subprocess.run(self.git_cmd + list(args), capture_output=True, creationflags=NO_WINDOW)
+        if check and p.returncode:
+            raise RuntimeError(f"git {args[0] if args[0] != '-C' else args[2]} failed: "
+                               f"{p.stderr.decode(errors='replace').strip()[:160]}")
+        return p.returncode
+
+    def run_cmd(self, ev, prof, tdir, outdir):
+        spec, seq = ev["task"], ev["seq"]
+        cwd = tdir
+        env = dict(os.environ)
+        if spec.get("src") == "git":
+            cwd = self.prepare_repo(spec, prof)
+            env["GHOST_REPO_DIR"] = str(cwd)
+        if spec.get("inputs"):
+            env["GHOST_INPUT_DIR"] = str(self.fetch_inputs(ev, tdir))
+        for k, v in (spec.get("args") or {}).items():
+            env[f"GHOST_ARG_{k.upper()}"] = str(v)
+        env.update(GHOST_TASK=str(seq), GHOST_TASK_DIR=str(tdir), GHOST_OUT=str(outdir), GHOST_SHA=str(spec.get("sha", "")),
+                   GHOST_REPO=str(spec.get("repo", "")), GHOST_INSTANCE=self.me)
+        subst = {"{repo_dir}": str(cwd), "{task_dir}": str(tdir), "{out_dir}": str(outdir)}
+        cmd = prof["cmd"] if isinstance(prof["cmd"], list) else shlex.split(prof["cmd"], posix=not IS_WIN)
+        cmd = [expand(c) if c.startswith("~") else subst.get(c, c) for c in cmd]
+        resolved = shutil.which(cmd[0], path=env.get("PATH")) or cmd[0]
+        if IS_WIN and Path(resolved).suffix.lower() in (".bat", ".cmd") and not prof.get("allow_batch"):
+            raise RuntimeError("batch files (.bat/.cmd) re-parse arguments via cmd.exe; set allow_batch in the profile to permit")
+        for k, flag in (prof.get("arg_flags") or {}).items():   # e.g. {"filter": "--filter"} → [--filter, <value>]
+            if k in (spec.get("args") or {}):
+                cmd += [flag, str(spec["args"][k])]
+        limit = int(prof.get("timeout", 1800))
+        timeout = min(int(spec.get("timeout") or limit), limit)
+        logf = outdir / "run.log"
+        t0 = time.time()
+        with open(logf, "wb") as lf:
+            kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | NO_WINDOW} if IS_WIN else {"start_new_session": True}
+            p = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdout=lf, stderr=subprocess.STDOUT, **kw)
+            try:
+                rc = p.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                kill_tree(p)
+                rc = None
+        dur = fmt_dur(time.time() - t0)
+        summary = read_json(outdir / "summary.json")
+        tail = logf.read_bytes().decode("utf-8", "replace").splitlines()[-10:]
+        if rc is None:
+            return "fail", f"timeout after {dur} ({timeout}s limit)", "\n".join(tail)
+        if isinstance(summary, dict) and "total" in summary:
+            passed, failed, total = summary.get("passed", 0), summary.get("failed", 0), summary.get("total", 0)
+            ok = rc == 0 and not failed
+            text = f"{passed}/{total} passed, {failed} failed, {dur}" + (f" · {summary['summary']}" if summary.get("summary") else "")
+            body = "" if ok else "\n".join(str(f) for f in (summary.get("failures") or tail)[:10])
+            return ("pass" if ok else "fail"), text, body
+        if rc == 0:
+            return "pass", f"exit 0, {dur} [{spec.get('profile')}]", ""
+        return "fail", f"exit {rc}, {dur} [{spec.get('profile')}]", "\n".join(tail)
+
+    # ── local LLM profiles ──
+    def run_llm(self, ev, prof, tdir, outdir):
+        spec = ev["task"]
+        text_in = ""
+        if spec.get("inputs"):
+            d = self.fetch_inputs(ev, tdir)
+            parts = [f"=== {p.name} ===\n" + p.read_bytes().decode("utf-8", "replace") for p in sorted(d.iterdir())]
+            text_in = "\n\n".join(parts)
+        text_in = clip(text_in, int(prof.get("max_input_chars", 48000)))
+        instruction = ev.get("text", "") + (("\n" + ev["body"]) if ev.get("body") else "")
+        values = {"input": text_in, "instruction": instruction}
+        for k, v in (spec.get("args") or {}).items():
+            values[f"arg_{k}"] = str(v)
+        for k in prof.get("params", []):
+            values.setdefault(f"arg_{k}", str((prof.get("defaults") or {}).get(k, "")))
+        prompt = re.sub(r"\{([a-z_]+)\}", lambda m: values.get(m.group(1), m.group(0)), prof["prompt"])
+        model = prof.get("model") or self.llm.get("default_model")
+        if not model:
+            raise RuntimeError("no model configured (profile.model or llm.default_model)")
+        body = {"model": model, "prompt": prompt, "stream": False,
+                "options": {"temperature": float(prof.get("temperature", 0.2)),
+                            "num_ctx": int(prof.get("num_ctx", self.llm.get("num_ctx", 8192)))}}
+        if prof.get("system"):
+            body["system"] = prof["system"]
+        t0 = time.time()
+        req = urllib.request.Request(self.llm.get("endpoint", "http://127.0.0.1:11434") + "/api/generate",
+                                     data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+        limit = int(prof.get("timeout", 900))
+        try:
+            with urllib.request.urlopen(req, timeout=min(int(spec.get("timeout") or limit), limit)) as r:
+                res = json.load(r)
+        except (OSError, ValueError, urllib.error.URLError) as e:
+            return "fail", f"local LLM unavailable: {e}"[:150], ""
+        answer = (res.get("response") or "").strip()
+        if not answer:
+            return "fail", f"[llm {model}] empty answer", ""
+        (outdir / "output.md").write_text(answer + "\n", encoding="utf-8")
+        tps = ""
+        if res.get("eval_count") and res.get("eval_duration"):
+            tps = f", {res['eval_count'] / (res['eval_duration'] / 1e9):.0f} tok/s"
+        first = next((ln.strip("#*- ").strip() for ln in answer.splitlines() if ln.strip()), "")
+        lines = answer.splitlines()
+        shown = "\n".join(lines[:15]) + (f"\n… +{len(lines) - 15} lines (artifact output.md)" if len(lines) > 15 else "")
+        return ("done", f"[llm {model}] {first}"[:150],
+                shown + f"\n(local LLM, {fmt_dur(time.time() - t0)}{tps}; low-trust: verify before acting)")
+
+
+# ── helpers ──
+def clip(s, n):
+    if len(s) <= n:
+        return s
+    head = int(n * 0.35)
+    tail = n - head
+    return s[:head] + f"\n\n…[{len(s) - n} chars omitted]…\n\n" + s[-tail:]
+
+
+def fmt_dur(s):
+    s = int(s)
+    return f"{s}s" if s < 120 else f"{s // 60}m{s % 60:02d}s"
+
+
+def read_json(p):
+    try:
+        return json.loads(Path(p).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+
+
+def kill_tree(p):
+    try:
+        if IS_WIN:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True, creationflags=NO_WINDOW)
+        else:
+            os.killpg(p.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        p.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def ram_gb():
+    try:
+        if IS_WIN:
+            import ctypes
+
+            class MS(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("sullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            m = MS()
+            m.dwLength = ctypes.sizeof(MS)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+            return round(m.ullTotalPhys / 2**30)
+        with open("/proc/meminfo") as f:
+            return round(int(f.readline().split()[1]) / 2**20)
+    except Exception:
+        return None
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Ghost Bus runner (zero-AI-token worker)")
+    ap.add_argument("--me", required=True, help="<host>-run or <host>-llm")
+    ap.add_argument("--config", default=os.environ.get("GHOST_RUNNER_CONFIG", "~/.ghost/runner.json"))
+    ap.add_argument("--once", action="store_true", help="handle one wake (or timeout) and exit")
+    ap.add_argument("--log", help="append log lines to this file (for windowless autostart)")
+    a = ap.parse_args()
+    if a.log:
+        Path(expand(a.log)).parent.mkdir(parents=True, exist_ok=True)
+        lf = Path(expand(a.log))
+        if lf.exists() and lf.stat().st_size > 5_000_000:
+            lf.replace(lf.with_suffix(".old.log"))
+        sys.stderr = open(lf, "a", encoding="utf-8", buffering=1)
+    cfg = read_json(expand(a.config))
+    if not isinstance(cfg, dict):
+        raise SystemExit(f"ghost-runner: cannot read config {a.config}")
+    while True:                      # self-healing: autostart entries do not restart crashed processes
+        try:
+            Runner(a.me, cfg, a.once).loop()
+            return
+        except Exception as e:
+            if a.once:
+                raise
+            log(f"crashed: {e!r}; restarting in 10s")
+            time.sleep(10)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

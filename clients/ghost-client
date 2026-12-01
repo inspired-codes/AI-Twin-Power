@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Ghost Bus client for worker hosts (Windows / Linux / macOS).
+
+Makes `ghost <args>` on a worker behave like `ghost <args>` on the bus host:
+every call is forwarded over SSH to the bus host's `ghost remote` gateway.
+  * argv travels as a JSON array on stdin (no remote shell parsing, no quoting bugs)
+  * files (artifact put, task --input) travel as a tar stream after that line
+  * `ghost wait` reconnects with backoff when Wi-Fi/SSH drops
+
+Local-only subcommands:
+  ghost git <git args>     run git with the bus SSH key (for clone/fetch of allowed repos)
+  ghost doctor             local checks + a gateway round trip
+  ghost config             show the client configuration
+
+Config: ~/.ghost/config.json (override: GHOST_CLIENT_CONFIG). Stdlib only, Python >= 3.8.
+"""
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+from pathlib import Path
+
+VERSION = "2.0.0-dev"
+CONFIG = Path(os.environ.get("GHOST_CLIENT_CONFIG") or (Path.home() / ".ghost" / "config.json")).expanduser()
+EXIT_UNREACHABLE = 5
+def _no_window():
+    """CREATE_NO_WINDOW only when we have no console (pythonw/runner); keeps Ctrl-C working interactively."""
+    if os.name != "nt":
+        return {}
+    try:
+        import ctypes
+        return {} if ctypes.windll.kernel32.GetConsoleWindow() else {"creationflags": 0x08000000}
+    except Exception:
+        return {}
+
+
+NO_WINDOW = _no_window()
+
+
+def die(msg, code=2):
+    print(f"ghost: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def load_config():
+    try:
+        cfg = json.loads(CONFIG.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        die(f"no client config at {CONFIG} (run the join script first)")
+    except ValueError as e:
+        die(f"invalid client config {CONFIG}: {e}")
+    for k in ("host", "bus_host", "bus_user"):
+        if not cfg.get(k):
+            die(f"client config is missing '{k}'")
+    base = CONFIG.parent
+    cfg.setdefault("port", 22)
+    cfg["key"] = str(Path(cfg.get("key") or base / "id_ed25519").expanduser())
+    cfg["known_hosts"] = str(Path(cfg.get("known_hosts") or base / "known_hosts").expanduser())
+    return cfg
+
+
+def ssh_cmd(cfg):
+    override = os.environ.get("GHOST_SSH")
+    exe = shlex.split(override) if override else [shutil.which("ssh") or die("ssh client not found (install OpenSSH)")]
+    kh = Path(cfg["known_hosts"])
+    strict = "yes" if kh.is_file() and kh.stat().st_size > 0 else "accept-new"
+    return exe + [
+        "-i", cfg["key"], "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "ConnectTimeout=10",
+        # quoted: OpenSSH splits unquoted values on whitespace ("C:/Users/John Doe/…")
+        "-o", f'UserKnownHostsFile="{kh.as_posix()}"', "-o", f"StrictHostKeyChecking={strict}",
+        "-o", "LogLevel=ERROR",
+    ]
+
+
+def target(cfg):
+    return ["-p", str(cfg["port"]), f"{cfg['bus_user']}@{cfg['bus_host']}"]
+
+
+def rpc(cfg, argv, payload=b"", capture=False):
+    """Run one ghost command on the bus host. Returns (rc, stdout bytes | None)."""
+    cmd = ssh_cmd(cfg) + target(cfg) + ["ghost-rpc"]
+    try:
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE if capture else None, **NO_WINDOW)
+    except OSError as e:
+        die(f"cannot start ssh: {e}", EXIT_UNREACHABLE)
+    try:
+        p.stdin.write(json.dumps(argv).encode() + b"\n" + payload)
+        p.stdin.close()
+    except BrokenPipeError:
+        pass
+    out = p.stdout.read() if capture else None
+    rc = p.wait()
+    return (EXIT_UNREACHABLE if rc == 255 else rc), out
+
+
+def make_tar(paths):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for p in paths:
+            p = Path(p)
+            if not p.is_file():
+                die(f"not a file: {p}")
+            tf.add(str(p), arcname=p.name, recursive=False)
+    return buf.getvalue()
+
+
+def split_opt(args, name, takes_value=True):
+    """Remove all `--name value` occurrences; return (remaining, values)."""
+    rest, vals, i = [], [], 0
+    while i < len(args):
+        a = args[i]
+        if a == f"--{name}" and takes_value and i + 1 < len(args):
+            vals.append(args[i + 1])
+            i += 2
+            continue
+        if a.startswith(f"--{name}="):
+            vals.append(a.split("=", 1)[1])
+            i += 1
+            continue
+        rest.append(a)
+        i += 1
+    return rest, vals
+
+
+UPTO_RE = re.compile(rb'\[upto #(\d+)\]|"ghost": "batch".*?"upto": (\d+)')
+
+
+def ack_file(cfg, me):
+    me = me if "-" in me else f"{cfg['host']}-{me}"
+    return CONFIG.parent / "acks" / re.sub(r"[^a-z0-9-]", "", me)
+
+
+def cmd_wait(cfg, argv):
+    """Forward `wait`, reconnecting with backoff when the bus host is unreachable.
+
+    Acks are explicit: after a batch was received completely, its `upto` is stored and sent as
+    `--ack` with the next wait. A batch lost to a dropped connection is therefore redelivered."""
+    _, tvals = split_opt(list(argv), "timeout")
+    deadline = time.time() + float(tvals[-1]) if tvals else None
+    af = ack_file(cfg, argv[1]) if len(argv) > 1 and not argv[1].startswith("-") else None
+    delays = [1, 2, 5, 10, 30]
+    attempt = 0
+    while True:
+        args = list(argv)
+        if af and af.exists() and "--ack" not in args and os.environ.get("GHOST_NO_AUTO_ACK") != "1":
+            val = af.read_text().strip()
+            if val.isdigit():
+                args += ["--ack", val]
+        rc, out = rpc(cfg, args, capture=True)
+        if out:
+            sys.stdout.buffer.write(out)
+            sys.stdout.flush()
+        if rc == 0 and af and out and "--ack" not in argv:
+            m = UPTO_RE.search(out)
+            if m:
+                af.parent.mkdir(parents=True, exist_ok=True)
+                tmp = af.with_suffix(".tmp")
+                tmp.write_text((m.group(1) or m.group(2)).decode())
+                os.replace(tmp, af)
+        if rc != EXIT_UNREACHABLE:
+            return rc
+        if deadline and time.time() >= deadline:
+            return 3
+        d = delays[min(attempt, len(delays) - 1)]
+        attempt += 1
+        print(f"ghost: bus host {cfg['bus_host']} unreachable, retry {attempt} in {d}s", file=sys.stderr)
+        time.sleep(d)
+
+
+def git_ssh_command(cfg):
+    """GIT_SSH_COMMAND is run by sh (Git for Windows too): single-quote every word, forward slashes."""
+    parts = [p.replace("\\", "/") for p in ssh_cmd(cfg)]
+    return " ".join("'" + p.replace("'", "'\\''") + "'" for p in parts)
+
+
+def cmd_git(cfg, args):
+    env = dict(os.environ, GIT_SSH_COMMAND=git_ssh_command(cfg), GIT_SSH_VARIANT="ssh")
+    git = shutil.which("git") or die("git not found (install Git)")
+    return subprocess.call([git] + list(args), env=env)
+
+
+def cmd_doctor(cfg):
+    ok = True
+
+    def line(good, msg):
+        nonlocal ok
+        ok = ok and good is not False
+        print(("OK  " if good else ("WARN" if good is None else "FAIL")) + " " + msg)
+
+    line(sys.version_info >= (3, 8), f"python {sys.version.split()[0]}")
+    line(bool(os.environ.get("GHOST_SSH") or shutil.which("ssh")), "ssh client " + (shutil.which("ssh") or "missing"))
+    line(True if shutil.which("git") else None, "git " + (shutil.which("git") or "missing (needed for src=git tasks)"))
+    line(Path(cfg["key"]).is_file(), f"key {cfg['key']}")
+    kh = Path(cfg["known_hosts"])
+    line(True if kh.is_file() and kh.stat().st_size else None,
+         f"pinned bus host key {kh}" if kh.is_file() and kh.stat().st_size else "bus host key not pinned (trust on first use)")
+    rc, out = rpc(cfg, ["doctor"], capture=True)
+    if rc == 0:
+        msg = (out or b"").decode("utf-8", "replace").strip()
+        line(True, "gateway: " + (msg[4:] if msg.startswith("OK  ") else msg))
+    elif rc == EXIT_UNREACHABLE:
+        line(False, f"cannot reach {cfg['bus_user']}@{cfg['bus_host']}:{cfg['port']} (network, sshd, or key not approved yet)")
+    else:
+        line(False, f"gateway refused (rc {rc}); is the key installed with `ghost worker key {cfg['host']} … --apply`?")
+    return 0 if ok else 1
+
+
+def main():
+    argv = sys.argv[1:] or ["status"]
+    cmd = argv[0]
+    if cmd in ("config",):
+        print(f"{CONFIG}\n{CONFIG.read_text(encoding='utf-8') if CONFIG.exists() else '(missing)'}")
+        return 0
+    if cmd in ("client-version",):
+        print(f"ghost-client {VERSION}")
+        return 0
+    cfg = load_config()
+    if cmd == "git":
+        return cmd_git(cfg, argv[1:])
+    if cmd == "doctor":
+        return cmd_doctor(cfg)
+    if cmd == "wait":
+        return cmd_wait(cfg, argv)
+    if cmd == "artifact" and len(argv) > 1 and argv[1] == "put":
+        if len(argv) < 5:
+            die("usage: ghost artifact put <seq> <me> <file>...")
+        return rpc(cfg, argv[:4] + ["--tar"], make_tar(argv[4:]))[0]
+    if cmd == "artifact" and len(argv) > 1 and argv[1] == "get":
+        rest, outs = split_opt(argv, "out")
+        if outs:
+            rc, data = rpc(cfg, rest + ["--raw"], capture=True)
+            if rc == 0:
+                Path(outs[-1]).parent.mkdir(parents=True, exist_ok=True)
+                Path(outs[-1]).write_bytes(data or b"")
+            return rc
+    if cmd == "task":
+        rest, inputs = split_opt(argv, "input")
+        if inputs:
+            return rpc(cfg, rest + ["--input-tar"], make_tar(inputs))[0]
+    if cmd == "node" and len(argv) > 1 and argv[1] == "register":
+        rest, files = split_opt(argv, "file")
+        payload = Path(files[-1]).read_bytes() if files else sys.stdin.buffer.read(16385)
+        return rpc(cfg, rest, payload)[0]
+    return rpc(cfg, argv)[0]
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

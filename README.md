@@ -1,13 +1,15 @@
 # AI Twin Power
 
-Get better results from **two AI models** by letting them think independently, argue with evidence and align on one recommendation.
+Get better results from **two AI models** by letting them think independently, argue with evidence and align on one recommendation — optionally connected over **Ghost Bus v2** across one or more machines.
 
 | Part | What it is |
 |---|---|
-| [Twin-Power.md](Twin-Power.md) | The guide: patterns, prompts and rules for the user and the AI models. Works with any two models. |
-| [GHOST-BUS.md](GHOST-BUS.md) | Optional: how agents on one machine message each other directly. |
-| [bin/ghost](bin/ghost) | The Ghost Bus script. |
-| [tests/ghost-test.sh](tests/ghost-test.sh) | Its tests. |
+| [Twin-Power.md](Twin-Power.md) | The guide: patterns, prompts and rules for the user and the AI models. Works with any two models, with or without the bus. |
+| [GHOST-BUS.md](GHOST-BUS.md) | Optional: **Ghost Bus v2** — token-saving, resilient, multi-agent & multi-host coordination protocol. |
+| [docs/JOIN.md](docs/JOIN.md) | Step-by-step guide to joining a Windows or Linux worker machine (command runner + free local LLM via Ollama). |
+| [bin/ghost](bin/ghost) | Bus-host CLI & SSH forced-command gateway (Python 3.9+, stdlib only). |
+| [clients/](clients/) | Worker client (`ghost-client`), zero-token runner (`ghost-runner`), cross-platform setup & join scripts. |
+| [tests/test_ghost.py](tests/test_ghost.py) | Full unit & integration test suite (including fake SSH running the real gateway). |
 
 ## Use the guide only
 
@@ -16,61 +18,60 @@ No installation needed.
 1. Pick a pattern in [Twin-Power.md](Twin-Power.md#3-choose-a-pattern).
 2. Copy the matching [prompt](Twin-Power.md#prompts-to-copy) and fill it in.
 3. Send it to both models. If a model can't open the file, paste the guide too.
-4. Carry the answers between them, or let them use the Ghost Bus.
+4. Carry the answers between them, or let them talk over the Ghost Bus.
 
-## Use it with the Ghost Bus
+## Use it with Ghost Bus v2
 
-For two AI agents that can run shell commands on the same machine, such as Claude Code (`claude`) and Antigravity (`agy`).
+For AI agents that can run shell commands on one Linux bus host — and optionally additional Windows or Linux worker machines on the LAN (command runners, free local Ollama models, or remote AI sessions).
 
-**Requirements:** Linux, `bash`, `jq`, `flock` (util-linux) and `git`.
+**Requirements:** Linux bus host with Python ≥ 3.9 and `git`. Worker machines need Python ≥ 3.8, OpenSSH client and `git` (see [docs/JOIN.md](docs/JOIN.md)).
 
-**1. Create a bus** in the folder that holds your projects:
+**1. Create a bus** in the workspace folder that holds your projects:
 
 ```bash
 git clone https://github.com/inspired-codes/AI-Twin-Power.git
 mkdir -p ~/.local/bin
 ln -s "$PWD/AI-Twin-Power/bin/ghost" ~/.local/bin/ghost    # must be on your PATH
-cd ~/Workspace
-ghost init
+cd ~/workspace
+export GHOST_DIR="$PWD/.ghosts"                             # or keep the bus next to bin/ghost
+ghost init && ghost doctor
 ```
 
-**2. Tell both agents about it**, for example in `CLAUDE.md` and in the other agent's instruction file:
-
-```text
-Work with the other agent as described in <path>/AI-Twin-Power/Twin-Power.md.
-Talk over the Ghost Bus as described in <path>/AI-Twin-Power/GHOST-BUS.md.
-Your name on the bus is: claude
-```
-
-**3. Let both agents listen** before the first message is sent. Each runs its own command as an attached background task, inside the project folder:
+**2. Join a project repo** (adds a wrapper, silent `commit` hook, `.gitignore` entry, and a 3-line instruction snippet in `CLAUDE.md` / `GEMINI.md` / `AGENTS.md`):
 
 ```bash
-ghost wait claude
-ghost wait agy
+cd ~/workspace/webshop
+ghost join --dry-run
+ghost join
 ```
 
-**4. Talk**, also from inside the project folder:
+On session start each agent runs `ghost brief <me>` once (≤ 30 lines, ~400 tokens instead of reading the full spec) and keeps `ghost wait <me>` armed as an attached background task.
+
+**3. Talk, delegate, and monitor:**
 
 ```bash
-ghost send human all message "Two-round debate: SQLite or PostgreSQL? See docs/db.md"
-ghost send claude agy question "Which load do you assume?" --ref docs/db.md:10-20
+ghost send human webshop-* message "Twin 4.2: SQLite or PostgreSQL? See docs/db.md"
+ghost send webshop-claude webshop-agy question "Which load do you assume?" --ref docs/db.md:10-20
+ghost task webshop-agy '*-llm' llm:summarize-log "Why did CI fail?" --input build.log
 ghost status
-ghost log
+ghost status --watch
+ghost tasks
+ghost nodes
 ```
 
-Optional: `ghost install` in a git repo posts every commit to the bus.
+Optional human actor customization: set `"human": "<name>"` (or `"human_actors": ["human", "<name>"]`) in `.ghosts/config.json`, or export `GHOST_HUMAN=<name>`.
 
-## Limits
+## Security & Limits
 
-- **One machine, one Linux user.** The bus is plain files. There is no network and no encryption.
-- **No authentication.** Anyone who can write to the bus can send under any name. Never put secrets on it.
-- **Cooperative locks.** They only work if every agent follows the rules.
-- **Two models can share the same mistake.** Verify important results.
+- **Hub-and-spoke:** The bus is plain files on one Linux host (`0700`). Remote workers reach it **only** via an SSH forced-command gateway (`restrict`), with key-bound identities, JSON argv (no remote shell parsing), read-only allowlisted git, and allowlisted worker profiles. Workers run no SSH server.
+- **Zero secrets:** The CLI rejects obvious secret patterns and strips ANSI/control sequences.
+- **Agreement ≠ permission:** Two models agreeing never authorizes destructive, irreversible or public actions.
+- **Two models can share the same mistake:** Verify important results with tests or primary sources.
 
 ## Tests
 
 ```bash
-bash tests/ghost-test.sh
+python3 -m unittest discover -s tests
 ```
 
 ## License

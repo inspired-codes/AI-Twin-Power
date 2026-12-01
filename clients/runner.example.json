@@ -1,0 +1,133 @@
+{
+  "_comment": "Ghost Bus runner config. Security: a profile only accepts tasks from hosts in allow_hosts (default: the bus host 'local' and this machine); task args must match param_patterns (default: no shell metacharacters, no leading '-'). Copy to ~/.ghost/runner.json (Windows: %USERPROFILE%\\.ghost\\runner.json) and adapt. Only profiles listed here can ever run on this machine.",
+  "work_dir": "~/.ghost/work",
+  "wait_timeout": 600,
+  "gpu": "",
+  "repo_url": "ssh://user@bushost.local:22/home/user/workspace/{repo}",
+  "llm": {
+    "endpoint": "http://127.0.0.1:11434",
+    "default_model": "qwen2.5:7b-instruct",
+    "num_ctx": 8192
+  },
+  "profiles": {
+    "test": {
+      "kind": "cmd",
+      "repos": [
+        "webshop",
+        "docs",
+        "scanner"
+      ],
+      "cmd": [
+        "dotnet",
+        "test",
+        "--nologo",
+        "--logger",
+        "trx;LogFileName=results.trx",
+        "--results-directory",
+        "{out_dir}"
+      ],
+      "params": [
+        "filter"
+      ],
+      "arg_flags": {
+        "filter": "--filter"
+      },
+      "timeout": 1800,
+      "clean": true,
+      "param_patterns": {
+        "filter": "^[A-Za-z0-9_.][A-Za-z0-9._=~!&|() -]{0,199}$"
+      },
+      "_comment": "dotnet test --filter needs & | ( ) !, safe here because cmd is an argv list (no shell) and dotnet.exe is not a batch file."
+    },
+    "script": {
+      "_comment": "Runs the repo's own Windows test entry point. The script decides what to do; it may write $env:GHOST_OUT\\summary.json ({passed, failed, total, failures[], summary}).",
+      "kind": "cmd",
+      "repos": [
+        "webshop",
+        "docs"
+      ],
+      "cmd": [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "scripts/win-test.ps1"
+      ],
+      "params": [
+        "filter",
+        "suite"
+      ],
+      "timeout": 3600
+    },
+    "smoke-payload": {
+      "_comment": "src=inputs: runs a prebuilt payload sent with `ghost task … --input app.zip`. The script finds it in $env:GHOST_INPUT_DIR.",
+      "kind": "cmd",
+      "cmd": [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "~/.ghost/profiles/smoke-payload.ps1"
+      ],
+      "timeout": 900
+    },
+    "llm:summarize-log": {
+      "kind": "llm",
+      "max_input_chars": 48000,
+      "prompt": "You are a precise build/test log analyst. Task: {instruction}\nSummarize the log below in at most 12 short lines: overall outcome first, then each distinct failure as `name: first error line`. No speculation, no advice.\n\n{input}",
+      "allow_hosts": [
+        "*"
+      ]
+    },
+    "llm:extract-errors": {
+      "kind": "llm",
+      "max_input_chars": 48000,
+      "prompt": "List every distinct error or failed test in the text below, one per line, formatted `file:line | message` when available. Deduplicate. Output only the list.\nContext: {instruction}\n\n{input}",
+      "allow_hosts": [
+        "*"
+      ]
+    },
+    "llm:commit-msg": {
+      "kind": "llm",
+      "max_input_chars": 24000,
+      "prompt": "Write a Conventional Commits message for this diff: one subject line (<= 72 chars), a blank line, then at most 5 bullet points. Output only the message.\nNotes: {instruction}\n\n{input}",
+      "allow_hosts": [
+        "*"
+      ]
+    },
+    "llm:translate": {
+      "kind": "llm",
+      "params": [
+        "lang"
+      ],
+      "defaults": {
+        "lang": "English"
+      },
+      "max_input_chars": 24000,
+      "prompt": "Translate the following text to {arg_lang}. Keep formatting, code and identifiers unchanged. Output only the translation.\n{instruction}\n\n{input}",
+      "allow_hosts": [
+        "*"
+      ]
+    },
+    "llm:review-hints": {
+      "kind": "llm",
+      "max_input_chars": 24000,
+      "prompt": "You are a careful code reviewer. List at most 8 concrete, checkable issues in this diff (bugs, missing null checks, resource leaks, security). One line each: `file:line | issue`. If nothing stands out, answer `no findings`.\nFocus: {instruction}\n\n{input}",
+      "allow_hosts": [
+        "*"
+      ]
+    },
+    "llm:ask": {
+      "kind": "llm",
+      "max_input_chars": 24000,
+      "prompt": "{instruction}\n\n{input}",
+      "allow_hosts": [
+        "*"
+      ]
+    }
+  }
+}
