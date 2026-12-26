@@ -9,7 +9,9 @@ import http.server
 import io
 import json
 import os
+import pwd
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -620,6 +622,192 @@ sys.exit(0 if ok else 1)
 
 
 # ───────────────────────────── runners ─────────────────────────────
+
+class LostBatchTests(Base):
+    def test_remote_batch_without_ack_is_redelivered(self):
+        self.setup_remote()
+        renv = dict(self.env, SSH_ORIGINAL_COMMAND="ghost-rpc")
+
+        def wait():
+            return self.g("remote", "--host", "winbox", env=renv,
+                          input=json.dumps(["wait", "winbox-claude", "--timeout", "2"]) + "\n")
+
+        self.g("send", "proj-claude", "winbox-claude", "question", "are you there?", code=0)
+        self.assertIn("are you there?", wait().stdout)
+        self.assertIn("are you there?", wait().stdout)      # the client never acknowledged it
+
+
+@unittest.skipUnless(sys.platform == "linux", "the socket broker is Linux only")
+class BrokerTests(Base):
+    """A thread stands in for systemd's Accept=yes: one `ghost broker` process per connection."""
+
+    def setUp(self):
+        super().setUp()
+        self.user = pwd.getpwuid(os.getuid()).pw_name
+        self.sock = str(Path(tempfile.mkdtemp(prefix="gb-", dir=self.tmp)) / "s")
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(self.sock)
+        self.listener.listen(16)
+        self.listener.settimeout(0.1)
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+        home = self.tmp / "other"
+        self.cenv = dict(self.env, GHOST_CLIENT_CONFIG=str(home / "config.json"))
+        self.c("setup-socket", "guest", "--socket", self.sock, code=0)
+
+    def tearDown(self):
+        self.stop.set()
+        self.thread.join(5)
+        self.listener.close()
+        super().tearDown()
+
+    def serve(self):
+        while not self.stop.is_set():
+            try:
+                conn, _ = self.listener.accept()
+            except socket.timeout:
+                continue
+            conn.setblocking(True)
+            self.procs.append(subprocess.Popen([PY, str(GHOST), "broker"], stdin=conn.fileno(),
+                                               stdout=conn.fileno(), stderr=subprocess.DEVNULL, env=self.env))
+            conn.close()
+
+    def c(self, *args, code=None):
+        return self.run_([PY, CLIENT, *args], self.cenv, code)
+
+    def register(self):
+        self.g("worker", "add", "guest", "--local-user", self.user, "--creators", "claude,agy", code=0)
+
+    def waiter(self):
+        return self.gh / "wait.guest-claude.pid"
+
+    def until(self, cond, what):
+        end = time.time() + 20
+        while not cond():
+            self.assertLess(time.time(), end, what)
+            time.sleep(0.05)
+
+    def client_bg(self, *args):
+        p = subprocess.Popen([PY, str(CLIENT), *args], env=self.cenv, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+        self.procs.append(p)
+        return p
+
+    def test_unregistered_user_is_refused(self):
+        p = self.c("status", code=1)
+        self.assertIn("not registered", p.stderr)
+        self.assertEqual(p.stdout, "")
+
+    def test_registration_rules(self):
+        self.g("worker", "add", "ghosts", "--local-user", self.user, code=1)          # a project name
+        self.register()
+        self.g("worker", "add", "guest2", "--local-user", self.user, code=1)          # one entry per user
+        self.g("worker", "key", "guest", PUBKEY, code=1)
+        self.g("worker", "add", "guest", "--bus-host", "bus.local", code=1)
+        self.assertIn("local user", self.g("worker", "list", code=0).stdout)
+
+    def test_send_reply_and_identity(self):
+        self.register()
+        self.c("send", "guest-claude", "proj-claude", "question", "hello from another user", code=0)
+        self.assertEqual((self.last()["from"], self.last()["host"]), ("guest-claude", "guest"))
+        self.assertIn("hello from another user", self.c("show", str(self.last()["seq"]), code=0).stdout)
+        p = self.c("send", "proj-claude", "proj-agy", "message", "forged", code=1)
+        self.assertIn("may only act as", p.stderr)
+        self.c("worker", "list", code=1)
+        self.c("broker", code=1)
+        self.assertNotIn("forged", (self.gh / "bus.jsonl").read_text())
+        self.assertIn("OK", self.c("doctor", code=0).stdout)
+
+    def test_binary_artifacts_and_inputs(self):
+        self.register()
+        blob = os.urandom(3 * 1024 * 1024)
+        src = self.tmp / "blob.bin"
+        src.write_bytes(blob)
+        self.c("task", "guest-claude", "proj-run", "test", "with input", "--input", str(src), code=0)
+        seq = str(self.last()["seq"])
+        out = self.tmp / "back.bin"
+        self.c("artifact", "get", seq, "blob.bin", "--out", str(out), code=0)
+        self.assertEqual(out.read_bytes(), blob)
+
+    def test_wait_wakes_and_acks(self):
+        self.register()
+        p = self.client_bg("wait", "guest-claude", "--timeout", "30")
+        self.until(self.waiter().exists, "waiter did not start")
+        self.g("send", "proj-claude", "guest-claude", "question", "ping one", code=0)
+        out, err = p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertIn("ping one", out)
+        self.assertNotIn("ping one", self.c("wait", "guest-claude", "--timeout", "1", code=3).stdout)
+
+    def test_wait_ends_when_caller_disappears(self):
+        self.register()
+        p = self.client_bg("wait", "guest-claude")
+        self.until(self.waiter().exists, "waiter did not start")
+        p.kill()
+        p.wait()
+        self.until(lambda: not self.waiter().exists(), "abandoned waiter kept running")
+
+    def test_new_wait_replaces_old_one(self):
+        self.register()
+        old = self.client_bg("wait", "guest-claude")
+        self.until(self.waiter().exists, "waiter did not start")
+        self.c("wait", "guest-claude", "--timeout", "1", code=3)
+        self.assertEqual(old.wait(timeout=20), 4)
+
+    def test_silent_caller_is_dropped(self):
+        self.register()
+        self.env["GHOST_BROKER_IDLE"] = "0.3"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(20)
+            s.connect(self.sock)
+            self.assertIn(b"too slow", s.makefile("rb").read())
+
+    def test_cut_off_reply_is_reported_and_not_resent(self):
+        calls = []
+        path = self.sock + "2"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(path)
+        srv.listen(4)
+
+        def half():
+            conn, _ = srv.accept()
+            calls.append(conn.recv(4096))
+            conn.sendall(b'{"ghost": "reply", "rc": 0, "out": 100, "err": 0}\npartial')
+            conn.close()
+
+        t = threading.Thread(target=half, daemon=True)
+        t.start()
+        Path(self.cenv["GHOST_CLIENT_CONFIG"]).write_text(json.dumps({"host": "guest", "socket": path}))
+        p = self.c("send", "guest-claude", "proj-claude", "message", "once", code=5)
+        t.join(10)
+        srv.close()
+        self.assertIn("may or may not have run", p.stderr)
+        self.assertEqual(len(calls), 1)
+
+    def test_units_are_generated(self):
+        self.register()
+        out = self.tmp / "units"
+        self.g("broker", "units", "--out", out, code=0)
+        unit = (out / "ghostbus@.service").read_text()
+        self.assertIn(f'Environment="GHOST_DIR={self.gh.resolve()}"', unit)
+        self.assertIn("SocketMode=0660", (out / "ghostbus.socket").read_text())
+        self.assertTrue((out / "ghost-client").is_file())
+        subprocess.run(["sh", "-n", str(out / "install.sh")], check=True)
+
+    @unittest.skipUnless(shutil.which("systemd-socket-activate"), "systemd-socket-activate not installed")
+    def test_with_real_systemd_activation(self):
+        self.register()
+        path = self.sock + "3"
+        env = [f"--setenv={k}={v}" for k, v in self.env.items() if k.startswith("GHOST_")]
+        p = subprocess.Popen(["systemd-socket-activate", "--listen", path, "--accept", "--inetd", *env, "--",
+                              PY, str(GHOST), "broker"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.procs.append(p)
+        self.until(lambda: Path(path).exists(), "socket not created")
+        Path(self.cenv["GHOST_CLIENT_CONFIG"]).write_text(json.dumps({"host": "guest", "socket": path}))
+        self.c("send", "guest-claude", "proj-claude", "message", "via systemd", code=0)
+        self.assertEqual(self.last()["text"], "via systemd")
+
 
 class FakeOllama(http.server.BaseHTTPRequestHandler):
     prompts = []

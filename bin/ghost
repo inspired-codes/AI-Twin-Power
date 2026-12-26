@@ -74,6 +74,8 @@ DEFAULTS = {
 
 REMOTE_HOST: str | None = None   # set by `ghost remote --host <h>`
 REMOTE_CREATORS: set = set()
+CALLER_GONE = None               # set by `ghost broker`: () -> True once the socket caller hung up
+BROKER_SOCKET = "/run/ghostbus/bus.sock"
 _PROJECT: str | None = None
 
 
@@ -817,6 +819,8 @@ def cmd_wait(args):
             upto = int(pend.get("upto") or cursor)
             if ack is not None:                        # explicit ack (clients, runners): exact
                 same = ack >= upto
+            elif REMOTE_HOST:                          # remote caller without --ack never got the batch
+                same = False
             else:                                      # local agents: same harness process ⇒ handled
                 same = (pend.get("agentPid"), str(pend.get("agentStart"))) == (agent[0], str(agent[1]))
             batch = [e for e in evs if cursor < e["seq"] <= upto and addressed(e, me)]
@@ -847,6 +851,8 @@ def cmd_wait(args):
                 return EXIT_OK
             if os.getppid() != ppid0:
                 return EXIT_SUPERSEDED                 # parent (shell / sshd session) is gone
+            if CALLER_GONE and CALLER_GONE():
+                return EXIT_SUPERSEDED                 # broker: the parent is systemd, so watch the socket
             if not ours():
                 return EXIT_SUPERSEDED
             t = now()
@@ -1776,14 +1782,21 @@ def cmd_doctor(args):
     hosts = load_remote().get("hosts", {})
     ak = authorized_keys_path()
     ak_text = ak.read_text() if ak.is_file() else ""
-    for h in hosts:
+    for h, c in hosts.items():
+        if "uid" in c:
+            up = Path(BROKER_SOCKET).is_socket()
+            check(True if up else None, f"local user {h} (uid {c['uid']}): broker socket {BROKER_SOCKET} "
+                  + ("present" if up else "not found (`ghost broker units`)"))
+            continue
         lines_h = [ln for ln in ak_text.splitlines() if f"--host {h}\"" in ln or f"--host {h} " in ln]
         if not lines_h:
             check(None, f"worker {h}: no authorized_keys entry yet (`ghost worker key {h} \"<pubkey>\" --apply`)")
         for ln in lines_h:
             check(ln.startswith("restrict,"), f"worker {h}: authorized_keys entry {'is' if ln.startswith('restrict,') else 'is NOT'} restricted")
-    sshd = sshd_settings()
-    if sshd:
+    sshd = sshd_settings() if any("uid" not in c for c in hosts.values()) or not hosts else {}
+    if hosts and all("uid" in c for c in hosts.values()):
+        pass                                   # only local users: sshd is not involved
+    elif sshd:
         check(sshd.get("passwordauthentication", "yes") == "no", f"sshd PasswordAuthentication={sshd.get('passwordauthentication', 'yes (default)')}")
     else:
         check(None, "sshd config not readable here (check PasswordAuthentication no, see docs/JOIN.md)")
@@ -1967,8 +1980,8 @@ PUBKEY_RE = re.compile(r"^(ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|ssh-rsa|s
 
 
 def cmd_worker(args):
-    pos, o = parse(args, flags=("repos", "creators", "bus-host", "bus-user", "port", "minutes", "bind", "out"),
-                   bools=("apply",))
+    pos, o = parse(args, flags=("repos", "creators", "bus-host", "bus-user", "local-user", "port", "minutes",
+                                "bind", "out"), bools=("apply",))
     action = pos[0] if pos else "list"
     if REMOTE_HOST:
         die("worker management is local only")
@@ -1979,6 +1992,9 @@ def cmd_worker(args):
         if not hosts:
             print("No worker hosts. Add one: ghost worker add <host> --bus-host <bus-host-address>")
         for h, c in hosts.items():
+            if "uid" in c:
+                print(f"{h:<12} creators {','.join(c.get('creators', []))}  local user {c.get('local_user')} (uid {c['uid']})")
+                continue
             print(f"{h:<12} creators {','.join(c.get('creators', []))}  repos {','.join(c.get('repos', [])) or '-'}  bus {c.get('bus_user')}@{c.get('bus_host')}")
         return EXIT_OK
     if len(pos) < 2 or not SCOPE_RE.match(pos[1]):
@@ -1990,6 +2006,10 @@ def cmd_worker(args):
         if bad:
             die(f"unknown creators: {bad}")
         repos = [r for r in (o.get("repos") or "").split(",") if r]
+        if "local-user" in o:
+            return add_local_user(rem, host, o["local-user"], creators, o)
+        if "uid" in hosts.get(host, {}):
+            die(f"{host} is a local user entry; run `ghost worker remove {host}` first", EXIT_REFUSED)
         for r in repos:
             if not REPO_RE.match(r):
                 die(f"invalid repo name: {r}")
@@ -2008,6 +2028,8 @@ def cmd_worker(args):
         return EXIT_OK
     if host not in hosts:
         die(f"unknown worker host: {host} (ghost worker add {host} …)")
+    if action in ("key", "bundle", "serve") and "uid" in hosts[host]:
+        die(f"{host} connects through the local socket; `worker {action}` is for SSH workers", EXIT_REFUSED)
     if action == "key":
         if len(pos) < 3:
             die('usage: ghost worker key <host> "<ssh public key>" [--apply]')
@@ -2141,7 +2163,6 @@ def audit(host: str, what: str):
 
 
 def cmd_remote(args):
-    global REMOTE_HOST, REMOTE_CREATORS, _PROJECT
     _, o = parse(args, flags=("host",))
     host = o.get("host", "")
     if not SCOPE_RE.match(host):
@@ -2149,8 +2170,6 @@ def cmd_remote(args):
     cfg = load_remote()["hosts"].get(host)
     if not cfg:
         die(f"gateway: host '{host}' is not registered")
-    REMOTE_HOST, _PROJECT = host, host
-    REMOTE_CREATORS = set(cfg.get("creators") or [])
     orig = os.environ.get("SSH_ORIGINAL_COMMAND", "").strip()
     m = re.fullmatch(r"git[- ]upload-pack '?([^'\s]+?)'?", orig)
     if m:
@@ -2158,7 +2177,14 @@ def cmd_remote(args):
     if orig not in ("", "ghost-rpc"):
         audit(host, f"DENY ssh command: {orig}")
         die("gateway: only ghost-rpc and read-only git are allowed")
-    line = sys.stdin.buffer.readline(65537)
+    return gateway_call(host, cfg, sys.stdin.buffer.readline(65537))
+
+
+def gateway_call(host: str, cfg: dict, line: bytes) -> int:
+    """Run one authenticated request (a JSON argv line) as `host`. Payload, if any, is on stdin."""
+    global REMOTE_HOST, REMOTE_CREATORS, _PROJECT
+    REMOTE_HOST, _PROJECT = host, host
+    REMOTE_CREATORS = set(cfg.get("creators") or [])
     if len(line) > 65536:
         die("gateway: request too large")
     try:
@@ -2219,6 +2245,255 @@ def remote_git(host: str, cfg: dict, path: str):
     os.execvp(os.environ.get("GHOST_GIT_UPLOAD_PACK", "git-upload-pack"), ["git-upload-pack", str(want)])
 
 
+# ───────────────────────────── local socket broker (optional) ─────────────────────────────
+
+def project_scopes() -> set:
+    """Names that already mean a project here; a local user must not be able to act under one."""
+    def slug(x) -> str:
+        return re.sub(r"[^a-z0-9]", "", str(x).lower())
+
+    aliases = dict(CFG["project_aliases"] or {})
+    names = {"ghosts", "human", slug(CFG["human"])} | {slug(v) for v in aliases.values()}
+    root = Path(str(CFG["repos_root"])).expanduser()
+    if root.is_dir():
+        for d in [root, *root.iterdir()]:
+            if (d / ".git").exists():
+                names.add(slug(aliases.get(d.name.lower(), d.name)))
+    hosts = load_remote()["hosts"]
+    names |= {scope_of(f.name[9:-5]) for f in GH.glob("presence.*.json")
+              if scope_of(f.name[9:-5]) not in hosts}
+    return names
+
+
+def add_local_user(rem: dict, host: str, user: str, creators: list, o: dict) -> int:
+    import pwd
+    try:
+        pw = pwd.getpwnam(user)
+    except KeyError:
+        die(f"no such local user: {user}")
+    if "repos" in o or "bus-host" in o:
+        die("--repos and --bus-host do not apply to --local-user (no git access over the socket)")
+    old = rem["hosts"].get(host)
+    if old and "uid" not in old:
+        die(f"{host} is an SSH worker; run `ghost worker remove {host} --apply` first", EXIT_REFUSED)
+    if not old and host in project_scopes():
+        die(f"'{host}' is already a project name here; pick another host name", EXIT_REFUSED)
+    taken = [h for h, c in rem["hosts"].items() if c.get("uid") == pw.pw_uid and h != host]
+    if taken:
+        die(f"user {user} is already registered as '{taken[0]}'", EXIT_REFUSED)
+    rem["hosts"][host] = {"creators": creators, "repos": [], "local_user": user, "uid": pw.pw_uid, "added": iso()}
+    write_json(GH / "remote.json", rem)
+    print(f"local user {user} (uid {pw.pw_uid}) registered as {host} (creators {','.join(creators)}).")
+    print("They can read the whole bus. Next: `ghost broker units`, then on their account "
+          f"`ghost-client setup-socket {host}`.")
+    return EXIT_OK
+
+
+def cmd_broker(args):
+    """One request from a Unix socket on stdin. systemd (Accept=yes) starts one process per connection."""
+    if REMOTE_HOST:
+        die("gateway: nested remote call")
+    if args[:1] == ["units"]:
+        return broker_units(args[1:])
+    if args:
+        die("usage: ghost broker (started by systemd) | ghost broker units [--group G] [--socket PATH] [--out DIR]")
+    import socket
+    import struct
+    try:
+        conn = socket.socket(fileno=os.dup(0))
+        if conn.family != socket.AF_UNIX:
+            raise OSError("not a Unix socket")
+        uid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+    except (OSError, AttributeError):
+        die("broker: stdin is not a Unix socket (use the systemd units from `ghost broker units`)")
+    null = os.open(os.devnull, os.O_RDWR)          # nothing but reply() may write to the socket
+    os.dup2(null, 0)
+    os.dup2(null, 1)
+    os.close(null)
+    try:
+        return broker_serve(conn, uid)
+    except OSError as e:                           # caller vanished or stalled
+        print(f"ghost broker: uid {uid}: {e}", file=sys.stderr)
+        return EXIT_OK
+    finally:
+        conn.close()
+
+
+def broker_serve(conn, uid: int) -> int:
+    import select
+    import tempfile
+    global CALLER_GONE
+    match = [(h, c) for h, c in load_remote()["hosts"].items() if c.get("uid") == uid]
+    if len(match) != 1:
+        print(f"ghost broker: DENY uid {uid}", file=sys.stderr)      # journal, not the bus audit log
+        return broker_reply(conn, EXIT_REFUSED, None, f"ghost: broker: uid {uid} is not registered "
+                            "(bus owner: ghost worker add <host> --local-user <name>)\n".encode())
+    host, cfg = match[0]
+    with tempfile.TemporaryFile() as inp, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        line = broker_read(conn, inp)
+        if line is None:
+            return broker_reply(conn, EXIT_REFUSED, None, b"ghost: broker: request too large or too slow\n")
+        poller = select.poll()
+        poller.register(conn, 0)                   # hangup/error are always reported
+        CALLER_GONE = lambda: any(ev & (select.POLLHUP | select.POLLERR) for _, ev in poller.poll(0))
+        saved = sys.stdin, sys.stdout, sys.stderr
+        wrap = [io.TextIOWrapper(f, encoding="utf-8", errors="replace", write_through=True) for f in (inp, out, err)]
+        sys.stdin, sys.stdout, sys.stderr = wrap
+        try:
+            rc = gateway_call(host, cfg, line)
+        except SystemExit as e:
+            rc = e.code if isinstance(e.code, int) else (EXIT_OK if e.code is None else EXIT_USAGE)
+        except Exception as e:                     # details go to the journal only
+            import traceback
+            traceback.print_exc(file=saved[2])
+            print(f"ghost: broker: internal error ({type(e).__name__})")
+            print(f"ghost: broker: internal error ({type(e).__name__})", file=sys.stderr)
+            rc = EXIT_USAGE
+        finally:
+            for w in wrap:
+                w.flush()
+                w.detach()
+            sys.stdin, sys.stdout, sys.stderr = saved
+            CALLER_GONE = None
+        err.seek(0)
+        return broker_reply(conn, rc, out, err.read())
+
+
+def broker_read(conn, payload):
+    """Read the request up to the caller's half-close: returns the argv line, spools the rest. None = refused."""
+    limit = (int(CFG["artifact_max_mb"]) + 16) * 1024 * 1024          # payload plus tar overhead
+    idle = float(os.environ.get("GHOST_BROKER_IDLE", "30"))
+    end, head, line, size = time.monotonic() + idle * 10, b"", None, 0
+    while True:
+        left = end - time.monotonic()
+        if left <= 0:
+            return None
+        conn.settimeout(min(idle, left))
+        try:
+            chunk = conn.recv(65536)
+        except TimeoutError:
+            return None
+        except OSError as e:
+            if type(e).__name__ == "timeout":      # Python < 3.10
+                return None
+            raise
+        if not chunk:
+            break
+        if line is None:
+            head += chunk
+            if b"\n" in head:
+                line, chunk = head.split(b"\n", 1)
+                line += b"\n"
+            elif len(head) > 65536:
+                return None
+            else:
+                continue
+        size += len(chunk)
+        if size > limit:
+            return None
+        payload.write(chunk)
+    payload.seek(0)
+    return head if line is None else line
+
+
+def broker_reply(conn, rc: int, out, err: bytes) -> int:
+    """Header line with lengths, then stderr, then stdout, so the client can detect a cut-off reply."""
+    n = out.seek(0, 2) if out else 0
+    conn.settimeout(60)
+    conn.sendall(json.dumps({"ghost": "reply", "rc": rc, "out": n, "err": len(err)}).encode() + b"\n" + err)
+    if out:
+        out.seek(0)
+        for chunk in iter(lambda: out.read(65536), b""):
+            conn.sendall(chunk)
+    return EXIT_OK
+
+
+SOCKET_UNIT = """# Ghost Bus local broker (generated by `ghost broker units`)
+[Unit]
+Description=Ghost Bus local broker socket
+
+[Socket]
+ListenStream=%(socket)s
+SocketUser=%(owner)s
+SocketGroup=%(group)s
+SocketMode=0660
+DirectoryMode=0755
+Accept=yes
+MaxConnections=64
+MaxConnectionsPerSource=16
+
+[Install]
+WantedBy=sockets.target
+"""
+
+SERVICE_UNIT = """# Ghost Bus local broker (generated by `ghost broker units`): one process per request
+[Unit]
+Description=Ghost Bus broker request
+CollectMode=inactive-or-failed
+
+[Service]
+User=%(owner)s
+Environment="GHOST_DIR=%(gh)s"
+ExecStart="%(python)s" "%(ghost)s" broker
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+NoNewPrivileges=yes
+UMask=0077
+"""
+
+INSTALL_SH = """#!/bin/sh
+# Installs the Ghost Bus local broker. Review the unit files first, then: sudo sh install.sh
+set -eu
+cd "$(dirname "$0")"
+install -m 0644 ghostbus.socket ghostbus@.service /etc/systemd/system/
+install -m 0755 ghost-client /usr/local/bin/ghost-client
+systemctl daemon-reload
+systemctl enable ghostbus.socket
+systemctl restart ghostbus.socket
+systemctl --no-pager status ghostbus.socket
+"""
+
+UNINSTALL_SH = """#!/bin/sh
+# Removes the Ghost Bus local broker: sudo sh uninstall.sh
+set -eu
+systemctl disable --now ghostbus.socket
+rm -f /etc/systemd/system/ghostbus.socket /etc/systemd/system/ghostbus@.service /usr/local/bin/ghost-client
+systemctl daemon-reload
+"""
+
+
+def broker_units(args) -> int:
+    import grp
+    import pwd
+    _, o = parse(args, flags=("group", "socket", "out"))
+    users = [c for c in load_remote()["hosts"].values() if "uid" in c]
+    group = o.get("group")
+    if not group:
+        if len(users) != 1:
+            die("register one local user first, or pass --group <a group all socket users are in>")
+        group = grp.getgrgid(pwd.getpwuid(users[0]["uid"]).pw_gid).gr_name
+    try:
+        grp.getgrnam(group)
+    except KeyError:
+        die(f"no such group: {group}")
+    vals = {"socket": o.get("socket", BROKER_SOCKET), "group": group, "owner": pwd.getpwuid(os.getuid()).pw_name,
+            "gh": str(GH), "python": sys.executable, "ghost": str(BIN / "ghost")}
+    for k, v in vals.items():
+        if re.search(r'[\s"\'\\%$]' if k in ("socket", "group", "owner") else r'["\\%$\n]', v):
+            die(f"unsupported character in {k}: {v!r}")
+    out = Path(o.get("out") or (ROOT / "dist" / "broker"))
+    out.mkdir(parents=True, exist_ok=True)
+    for name, text in (("ghostbus.socket", SOCKET_UNIT % vals), ("ghostbus@.service", SERVICE_UNIT % vals),
+                       ("install.sh", INSTALL_SH), ("uninstall.sh", UNINSTALL_SH)):
+        (out / name).write_text(text)
+    shutil.copyfile(ROOT / "clients" / "ghost-client", out / "ghost-client")
+    print(f"written to {out}: ghostbus.socket ghostbus@.service ghost-client install.sh uninstall.sh")
+    print(f"socket {vals['socket']} (group {group}) · runs {vals['ghost']} as {vals['owner']} on bus {vals['gh']}")
+    print(f"review, then: sudo sh {out / 'install.sh'}")
+    return EXIT_OK
+
+
 # ───────────────────────────── main ─────────────────────────────
 
 USAGE = f"""ghost {VERSION}: Ghost Bus v2 (spec: GHOSTS-BUS.md)
@@ -2235,7 +2510,8 @@ USAGE = f"""ghost {VERSION}: Ghost Bus v2 (spec: GHOSTS-BUS.md)
   ghost init · doctor [--fix] · join [--project slug] [--no-hooks] [--dry-run]
   ghost worker list | add <host> --bus-host H [--repos A,B] [--creators run,llm,claude,agy] | key <host> "<pubkey>" [--apply]
                | remove <host> [--apply] | bundle <host> | serve <host> [--port 8765]
-  ghost node register <host> < caps.json · remote --host <h> (SSH forced command only)"""
+  ghost node register <host> < caps.json · remote --host <h> (SSH forced command only)
+  optional, other users on this machine: ghost worker add <host> --local-user U · ghost broker units [--group G]"""
 
 
 def cmd_help(_args):
@@ -2252,6 +2528,7 @@ COMMANDS = {
     "progress": cmd_progress, "result": cmd_result, "tasks": cmd_tasks, "artifact": cmd_artifact,
     "node": cmd_node, "nodes": cmd_nodes, "status": cmd_status, "brief": cmd_brief, "init": cmd_init,
     "doctor": cmd_doctor, "join": cmd_join, "worker": cmd_worker, "remote": cmd_remote,
+    "broker": cmd_broker,
     "help": cmd_help, "--help": cmd_help, "-h": cmd_help, "version": cmd_version, "--version": cmd_version,
 }
 
@@ -2263,7 +2540,7 @@ def dispatch(argv: list) -> int:
         die(f"unknown command: {cmd} (try `ghost help`)")
     if REMOTE_HOST and cmd == "remote":
         die("gateway: nested remote call")
-    if cmd not in ("help", "--help", "-h", "version", "--version", "doctor", "worker"):
+    if cmd not in ("help", "--help", "-h", "version", "--version", "doctor", "worker", "broker"):
         BUS.ensure()
     rc = fn(argv[1:])
     return rc if isinstance(rc, int) else EXIT_OK
