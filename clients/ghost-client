@@ -12,6 +12,9 @@ Local-only subcommands:
   ghost doctor             local checks + a gateway round trip
   ghost config             show the client configuration
 
+Another user on the bus machine connects through the optional Unix socket broker instead of SSH:
+  ghost-client setup-socket <host> [--socket PATH]
+
 Config: ~/.ghost/config.json (override: GHOST_CLIENT_CONFIG). Stdlib only, Python >= 3.8.
 """
 import io
@@ -20,6 +23,7 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -55,6 +59,11 @@ def load_config():
         die(f"no client config at {CONFIG} (run the join script first)")
     except ValueError as e:
         die(f"invalid client config {CONFIG}: {e}")
+    if cfg.get("socket"):
+        cfg.setdefault("bus_host", cfg["socket"])
+        if not cfg.get("host"):
+            die("client config is missing 'host'")
+        return cfg
     for k in ("host", "bus_host", "bus_user"):
         if not cfg.get(k):
             die(f"client config is missing '{k}'")
@@ -85,6 +94,8 @@ def target(cfg):
 
 def rpc(cfg, argv, payload=b"", capture=False):
     """Run one ghost command on the bus host. Returns (rc, stdout bytes | None)."""
+    if cfg.get("socket"):
+        return socket_rpc(cfg, argv, payload, capture)
     cmd = ssh_cmd(cfg) + target(cfg) + ["ghost-rpc"]
     try:
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE if capture else None, **NO_WINDOW)
@@ -98,6 +109,64 @@ def rpc(cfg, argv, payload=b"", capture=False):
     out = p.stdout.read() if capture else None
     rc = p.wait()
     return (EXIT_UNREACHABLE if rc == 255 else rc), out
+
+
+def socket_rpc(cfg, argv, payload=b"", capture=False):
+    """One request to the local broker. Never resent here: only `wait` retries."""
+    if not hasattr(socket, "AF_UNIX"):
+        die("the socket broker needs Linux; use the SSH configuration")
+    path = cfg["socket"]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        try:
+            s.connect(path)
+        except PermissionError:
+            die(f"not allowed to open {path} (is this user in the socket's group?)", 1)
+        except OSError:
+            return EXIT_UNREACHABLE, None
+        try:
+            s.sendall(json.dumps(argv).encode() + b"\n" + payload)
+            s.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass                                   # the broker refused early: its reply says why
+        try:
+            with s.makefile("rb") as f:
+                head = json.loads(f.readline(65536))
+                rc, n_out, n_err = int(head["rc"]), int(head["out"]), int(head["err"])
+                sys.stderr.write(exactly(f, n_err).decode("utf-8", "replace"))
+                sys.stderr.flush()
+                if capture:
+                    return rc, exactly(f, n_out)
+                while n_out:
+                    chunk = exactly(f, min(n_out, 65536))
+                    sys.stdout.buffer.write(chunk)
+                    n_out -= len(chunk)
+                sys.stdout.flush()
+                return rc, None
+        except (OSError, ValueError, KeyError, TypeError):
+            if argv[:1] != ["wait"]:
+                print("ghost: no complete reply from the broker; the command may or may not have run "
+                      "(check `ghost log` before repeating it)", file=sys.stderr)
+            return EXIT_UNREACHABLE, None
+
+
+def exactly(f, n):
+    data = f.read(n)
+    if len(data) != n:
+        raise ValueError("cut-off reply")
+    return data
+
+
+def setup_socket(args):
+    rest, paths = split_opt(args, "socket")
+    if len(rest) != 1 or not re.match(r"^[a-z0-9]{1,32}$", rest[0]):
+        die("usage: ghost-client setup-socket <host> [--socket PATH]")
+    if CONFIG.exists():
+        die(f"{CONFIG} already exists; move it away first")
+    CONFIG.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    CONFIG.write_text(json.dumps({"host": rest[0], "socket": paths[-1] if paths else "/run/ghostbus/bus.sock"}) + "\n")
+    print(f"wrote {CONFIG}")
+    print(f"next: ghost-client doctor\n      so that `ghost` works: ln -s {Path(__file__).resolve()} ~/.local/bin/ghost")
+    return 0
 
 
 def make_tar(paths):
@@ -181,6 +250,8 @@ def git_ssh_command(cfg):
 
 
 def cmd_git(cfg, args):
+    if cfg.get("socket"):
+        die("git is not available through the socket broker")
     env = dict(os.environ, GIT_SSH_COMMAND=git_ssh_command(cfg), GIT_SSH_VARIANT="ssh")
     git = shutil.which("git") or die("git not found (install Git)")
     return subprocess.call([git] + list(args), env=env)
@@ -195,6 +266,12 @@ def cmd_doctor(cfg):
         print(("OK  " if good else ("WARN" if good is None else "FAIL")) + " " + msg)
 
     line(sys.version_info >= (3, 8), f"python {sys.version.split()[0]}")
+    if cfg.get("socket"):
+        rc, out = rpc(cfg, ["doctor"], capture=True)
+        msg = (out or b"").decode("utf-8", "replace").strip()
+        line(rc == 0, f"broker {cfg['socket']}: " + (msg.replace("OK  ", "", 1) if rc == 0 else
+             "not reachable (is ghostbus.socket active?)" if rc == EXIT_UNREACHABLE else "refused"))
+        return 0 if ok else 1
     line(bool(os.environ.get("GHOST_SSH") or shutil.which("ssh")), "ssh client " + (shutil.which("ssh") or "missing"))
     line(True if shutil.which("git") else None, "git " + (shutil.which("git") or "missing (needed for src=git tasks)"))
     line(Path(cfg["key"]).is_file(), f"key {cfg['key']}")
@@ -221,6 +298,8 @@ def main():
     if cmd in ("client-version",):
         print(f"ghost-client {VERSION}")
         return 0
+    if cmd == "setup-socket":
+        return setup_socket(argv[1:])
     cfg = load_config()
     if cmd == "git":
         return cmd_git(cfg, argv[1:])

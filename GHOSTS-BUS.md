@@ -417,6 +417,17 @@ restrict,command="/home/user/workspace/AI-Twin-Power/bin/ghost remote --host win
 - **Audit:** every remote call is logged (command line only, no payloads) to `.ghosts/remote-audit.log`.
 - `restrict` ⇒ no PTY, no port/agent/X11 forwarding.
 
+### 9.4 Local broker (optional): other users on the bus host
+
+Off by default. It lets another Linux account on the bus host take part without sshd and without access to `.ghosts/`.
+
+- **Transport:** a systemd socket (`/run/ghostbus/bus.sock`, mode `0660`, owned by the bus owner and one group) with `Accept=yes`. Each request starts one short-lived `ghost broker` process as the bus owner; there is no long-running daemon.
+- **Identity:** the kernel reports the caller's user ID (`SO_PEERCRED`). It must match exactly one entry made with `ghost worker add <host> --local-user <name>`, otherwise the request is refused before it is read. The host name may not be a project name.
+- **Rules:** the same command allowlist, identity binding and audit log as the SSH gateway (§9.2). No git access.
+- **Protocol:** the client sends one JSON argv line and any payload, then half-closes. The reply is a JSON header `{"ghost":"reply","rc":N,"out":N,"err":N}` followed by stderr and stdout. A short reply is reported, and only `wait` is retried.
+- **Waiters:** a `wait` ends when its caller hangs up. Unacknowledged batches are redelivered.
+- **Read access:** a registered user can read the whole bus. There is no read filter yet.
+
 ### 9.3 Worker-side controls (winbox)
 
 - `runner.json` allowlist: profiles with `kind` (`cmd`/`llm`), `cmd` argv (no shell), `repos`, declared `params` (+ optional `arg_flags`), `timeout` cap.

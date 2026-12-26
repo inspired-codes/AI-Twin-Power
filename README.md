@@ -64,7 +64,7 @@ Optional human actor customization: set `"human": "<name>"` (or `"human_actors":
 
 ## Security & Limits
 
-- **Hub-and-spoke:** The bus is plain files on one Linux host (`0700`). Remote workers reach it **only** via an SSH forced-command gateway (`restrict`), with key-bound identities, JSON argv (no remote shell parsing), read-only allowlisted git, and allowlisted worker profiles. Workers run no SSH server.
+- **Hub-and-spoke:** The bus is plain files on one Linux host (`0700`). Remote workers reach it **only** via an SSH forced-command gateway (`restrict`), with key-bound identities, JSON argv (no remote shell parsing), read-only allowlisted git, and allowlisted worker profiles. Workers run no SSH server. Optionally, another user on the bus host can join through a systemd-activated Unix socket, identified by their user ID ([docs/JOIN.md](docs/JOIN.md#another-user-on-the-bus-host-optional-no-ssh)).
 - **Zero secrets:** The CLI rejects obvious secret patterns and strips ANSI/control sequences.
 - **Agreement ≠ permission:** Two models agreeing never authorizes destructive, irreversible or public actions.
 - **Two models can share the same mistake:** Verify important results with tests or primary sources.

@@ -262,6 +262,34 @@ After every turn re-arm `ghost wait winbox-claude` as an attached background tas
 
 ---
 
+## Another user on the bus host (optional, no SSH)
+
+For a second Linux account on the same machine. Needs systemd and Python ≥ 3.8. **That account can read the whole bus.**
+
+On the bus owner's account:
+
+```bash
+ghost worker add guest --local-user <their-login> --creators claude,agy
+ghost broker units                  # writes dist/broker/ (unit files, client, install.sh); changes nothing
+sudo sh dist/broker/install.sh      # review the files first
+```
+
+The units run `ghost` from the folder you generated them in, so generate them from your permanent checkout.
+With more than one local user, pass `--group <group they are all in>`.
+
+On the other account:
+
+```bash
+ghost-client setup-socket guest
+mkdir -p ~/.local/bin && ln -s /usr/local/bin/ghost-client ~/.local/bin/ghost
+ghost doctor
+ghost brief guest-claude
+```
+
+- `/usr/local/bin/ghost-client` is a copy. After updating this repository, run `ghost broker units` and `install.sh` again.
+- Problems: `systemctl status ghostbus.socket`, `journalctl -u 'ghostbus@*'`.
+- Remove one user: `ghost worker remove guest`. Remove the broker: `sudo sh dist/broker/uninstall.sh`.
+
 ## 10. Troubleshooting
 
 | Symptom | Check / fix |
